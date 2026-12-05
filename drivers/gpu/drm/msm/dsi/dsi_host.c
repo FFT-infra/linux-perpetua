@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -196,6 +197,7 @@ struct msm_dsi_host {
 	 * before the boot framebuffer lets go of them to the first power-on.
 	 */
 	bool boot_stream;
+	bool irq_enabled;
 	bool enabled;
 	/*
 	 * A refresh switch set the video timing registers double buffered:
@@ -1845,11 +1847,17 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	int ret;
 
-	if (!msg || !msm_host->power_on)
+	if (!msg)
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
+	if (!msm_host->power_on || !msm_host->irq_enabled) {
+		ret = -EINVAL;
+		goto unlock_ret;
+	}
+
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+unlock_ret:
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
@@ -2385,20 +2393,31 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-
-	/* TODO: make sure dsi_cmd_mdp is idle.
-	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
-	 * to ask H/W to wait until cmd mdp is idle. S/W wait is not needed.
-	 * How to handle the old versions? Wait for mdp cmd done?
-	 */
+	u32 needed_ctrl = DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE;
 
 	/*
-	 * mdss interrupt is generated in mdp core clock domain
-	 * mdp clock need to be enabled to receive dsi interrupt
+	 * When the host is already powered on, link clocks are already configured
+	 * and enabled. Avoid re-running link_clk_set_rate() during active scanout,
+	 * and in command mode wait for any in-flight CMD_MDP/CMD_DMA burst to
+	 * finish before changing DMA power mode or triggering a DCS transfer.
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
+
+	if (msm_host->enabled && !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		u32 status0;
+		int ret;
+
+		ret = readl_poll_timeout(msm_host->ctrl_base + REG_DSI_STATUS0,
+					 status0,
+					 !(status0 & (DSI_STATUS0_CMD_MODE_MDP_BUSY |
+						      DSI_STATUS0_CMD_MODE_DMA_BUSY)),
+					 100, 20000);
+		if (ret)
+			DBG("cmd mode engine busy before xfer: 0x%x", status0);
+	}
 
 	/* TODO: vote for bus bandwidth */
 
@@ -2406,10 +2425,9 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 		dsi_set_tx_power_mode(0, msm_host);
 
 	msm_host->dma_cmd_ctrl_restore = dsi_read(msm_host, REG_DSI_CTRL);
-	dsi_write(msm_host, REG_DSI_CTRL,
-		msm_host->dma_cmd_ctrl_restore |
-		DSI_CTRL_CMD_MODE_EN |
-		DSI_CTRL_ENABLE);
+	if ((msm_host->dma_cmd_ctrl_restore & needed_ctrl) != needed_ctrl)
+		dsi_write(msm_host, REG_DSI_CTRL,
+			  msm_host->dma_cmd_ctrl_restore | needed_ctrl);
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
 
 	return 0;
@@ -2420,9 +2438,11 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	u32 needed_ctrl = DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE;
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
-	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
+	if ((msm_host->dma_cmd_ctrl_restore & needed_ctrl) != needed_ctrl)
+		dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
 
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
 		dsi_set_tx_power_mode(1, msm_host);
@@ -2666,14 +2686,20 @@ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->cmd_mutex);
 	enable_irq(msm_host->irq);
+	msm_host->irq_enabled = true;
+	mutex_unlock(&msm_host->cmd_mutex);
 }
 
 void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->cmd_mutex);
+	msm_host->irq_enabled = false;
 	disable_irq(msm_host->irq);
+	mutex_unlock(&msm_host->cmd_mutex);
 }
 
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
@@ -2835,6 +2861,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
 	mutex_lock(&msm_host->dev_mutex);
+	mutex_lock(&msm_host->cmd_mutex);
 	if (!msm_host->power_on) {
 		DBG("dsi host already off");
 		goto unlock_ret;
@@ -2858,6 +2885,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	host->boot_stream = false;
 
 unlock_ret:
+	mutex_unlock(&msm_host->cmd_mutex);
 	mutex_unlock(&msm_host->dev_mutex);
 	return 0;
 }
