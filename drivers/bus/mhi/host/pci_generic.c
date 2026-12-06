@@ -230,7 +230,6 @@ struct mhi_pci_dev_info {
 		.lpm_notify = false,			\
 		.offload_channel = false,		\
 		.doorbell_mode_switch = false,		\
-		.auto_queue = true,			\
 	}
 
 #define MHI_CHANNEL_CONFIG_UL_FP(ch_num, ch_name, el_count, ev_ring) \
@@ -515,7 +514,7 @@ static const struct mhi_channel_config mhi_qcom_sdx55_fusion_channels[] = {
 	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 0),
 	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 0),
 	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 32, 0),
-	MHI_CHANNEL_CONFIG_DL_AUTOQUEUE(21, "IPCR", 32, 0),
+	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 32, 0),
 	/*
 	 * The modem's own voice audio channels.  Downstream never lets the host
 	 * near them: mhi_satellite hands the pair straight to the ADSP, which
@@ -2152,7 +2151,7 @@ static int sdx_bl_probe(struct mhi_device *mhi_dev, const struct mhi_device_id *
 {
 	int err;
 
-	err = mhi_prepare_for_transfer_autoqueue(mhi_dev);
+	err = mhi_prepare_for_transfer(mhi_dev);
 	if (err) {
 		return err;
 	}
@@ -2255,8 +2254,7 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 static ssize_t reset_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
-	return sysfs_emit(buf, "pmx55=%s ctrl=%s
-",
+	return sysfs_emit(buf, "pmx55=%s ctrl=%s\n",
 			  sdx_pon_sdev ? "bound" : "none",
 			  sdx_ctrl ? "bound" : "none");
 }
