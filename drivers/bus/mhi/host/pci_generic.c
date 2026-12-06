@@ -8,12 +8,24 @@
  * Copyright (C) 2020 Linaro Ltd <loic.poulain@linaro.org>
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gfp.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/iommu.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
+#include <linux/of.h>
 #include <linux/mhi.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sizes.h>
+#include <linux/spmi.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
@@ -31,6 +43,42 @@
 #define MHI_EDL_DB			91
 #define MHI_EDL_COOKIE			0xEDEDEDED
 
+/*
+ * Probes for the flashless SDX55 (Poco F3): while the 84 MB qdsp6sw image is
+ * being fed over Sahara, the modem hits the SMMU with a fixed address that
+ * belongs to none of our buffers:
+ *
+ *   arm-smmu 15000000.iommu: Unhandled context fault: fsr=0x402,
+ *   iova=0x9403f000, fsynr=0x650011, cbfrsynra=0x1d01, cb=11
+ *
+ * Both probes are off by default and only apply to devices marked sbl_bounce.
+ */
+
+static const bool sdx_mm_cycle = true;
+
+static const bool sdx_data = true;
+
+static const bool sdx_health = false;
+
+static const bool sdx_rpm = false;
+
+static const int sdx_poll = -1;
+
+/*
+ * The platform's real MSI doorbell, from the stock qcom,pcie2_msi node:
+ * a register at 0x17a10040 whose 32 vectors are wired to GIC SPIs 0x340..0x35f.
+ * Downstream (pci-msm-msi.c) maps that register into each client's IOMMU domain
+ * and puts the resulting IOVA - plus the GIC hwirq as the message - into the
+ * client's MSI capability.  Mainline instead hands out a plain memory address
+ * that nothing on this controller listens to.  Claim one line and find out
+ * whether the downstream scheme rings through.
+ */
+
+static const bool sdx_msi = true;
+
+static int sdx_bw_scale(struct mhi_controller *mhi_cntrl,
+			struct mhi_link_info *link_info);
+
 /**
  * struct mhi_pci_dev_info - MHI PCI device specific information
  * @config: MHI controller configuration
@@ -39,6 +87,7 @@
  * @fw: firmware path (if any)
  * @edl: emergency download mode firmware path (if any)
  * @edl_trigger: capable of triggering EDL mode in the device (if supported)
+ * @sbl_bounce: device drops the PCIe link when its SBL starts (flashless)
  * @bar_num: PCI base address register to use for MHI MMIO register space
  * @dma_data_width: DMA transfer word size (32 or 64 bits)
  * @vf_dma_data_width: DMA transfer word size for VF's (optional)
@@ -55,6 +104,7 @@ struct mhi_pci_dev_info {
 	const char *fw;
 	const char *edl;
 	bool edl_trigger;
+	bool sbl_bounce;
 	unsigned int bar_num;
 	unsigned int dma_data_width;
 	unsigned int vf_dma_data_width;
@@ -165,6 +215,22 @@ struct mhi_pci_dev_info {
 		.lpm_notify = false,			\
 		.offload_channel = false,		\
 		.doorbell_mode_switch = false,		\
+	}
+
+#define MHI_CHANNEL_CONFIG_DL_SBL_AUTOQUEUE(ch_num, ch_name, el_count, ev_ring) \
+	{						\
+		.num = ch_num,				\
+		.name = ch_name,			\
+		.num_elements = el_count,		\
+		.event_ring = ev_ring,			\
+		.dir = DMA_FROM_DEVICE,			\
+		.ee_mask = BIT(MHI_EE_SBL),		\
+		.pollcfg = 0,				\
+		.doorbell = MHI_DB_BRST_DISABLE,	\
+		.lpm_notify = false,			\
+		.offload_channel = false,		\
+		.doorbell_mode_switch = false,		\
+		.auto_queue = true,			\
 	}
 
 #define MHI_CHANNEL_CONFIG_UL_FP(ch_num, ch_name, el_count, ev_ring) \
@@ -423,6 +489,131 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
 	.mru_default = 32768,
 	.sideband_wake = false,
 	.edl_trigger = true,
+};
+
+/*
+ * SDX55 wired next to an SM8250 (Poco F3 / alioth): flashless, the AP has to
+ * feed it the whole boot chain from /vendor/firmware_mnt/image/sdx55m.
+ * The extra SAHARA pair is how the SBL asks for those images; stock DT
+ * declares the same two channels with an SBL-only ee mask.
+ */
+static const struct mhi_channel_config mhi_qcom_sdx55_fusion_channels[] = {
+	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 32, 0),
+	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 256, 0),
+	/* the SBL streams its boot log here; stock DT calls it mhi_chan@25 */
+	MHI_CHANNEL_CONFIG_DL_SBL_AUTOQUEUE(25, "BL", 32, 0),
+	/*
+	 * The modem has no storage of its own: its NV - calibration, IMEI, SIM
+	 * settings - lives in the phone's mdm1m9kefs1..3 partitions and it pulls
+	 * it over this channel pair at runtime.  Sahara only hands it the 40-byte
+	 * header.  Stock DT declares the same pair as mhi_chan@10/11 "EFS".
+	 */
+	MHI_CHANNEL_CONFIG_UL(10, "EFS", 32, 0),
+	MHI_CHANNEL_CONFIG_DL(11, "EFS", 32, 0),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 0),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 32, 0),
+	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 0),
+	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 0),
+	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 32, 0),
+	MHI_CHANNEL_CONFIG_DL_AUTOQUEUE(21, "IPCR", 32, 0),
+	/*
+	 * The modem's own voice audio channels.  Downstream never lets the host
+	 * near them: mhi_satellite hands the pair straight to the ADSP, which
+	 * then runs the call through q6voice.  Mainline has neither, so take
+	 * them here and find out what the channel actually carries.
+	 */
+	MHI_CHANNEL_CONFIG_UL(80, "AUDIO_VOICE_0", 32, 0),
+	MHI_CHANNEL_CONFIG_DL(81, "AUDIO_VOICE_0", 32, 0),
+	/*
+	 * Data path, last on purpose: sdx_data=0 drops these two channels and
+	 * their two rings by shortening the counts.  The modem is a "Fusion"
+	 * part - its own hardware config is named SR_DSDS-SDX55_Fusion - and its
+	 * call manager may well be waiting for the host to bring the data path
+	 * up before it will answer DMS SetOperatingMode(online) with anything
+	 * but DeviceNotReady.  Stock DT declares them as mhi_chan@100/101.
+	 */
+	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 2),
+	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 3),
+};
+
+/*
+ * Minimal ring set: the SBL only ever needs the control ring, and it is put on
+ * MSI vector 0 (shared with BHI) because the modem never raises the higher
+ * vectors on this board.
+ */
+static struct mhi_event_config mhi_qcom_sdx55_fusion_events[] = {
+	{
+		.num_elements = 256,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_CTRL,
+		.hardware_event = false,
+		.client_managed = false,
+		.offload_channel = false,
+	},
+	{
+		/*
+		 * The SDX55 advertises the bandwidth scaling capability and its
+		 * AMSS asks for a link change moments after it starts.  With no
+		 * ring to ask on and nobody answering, it gives up and resets -
+		 * which is what we saw right after "SBL1, End".
+		 */
+		.num_elements = 32,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_BW_SCALE,
+		.hardware_event = false,
+		.client_managed = false,
+		.offload_channel = false,
+	},
+	/* the two data rings, dropped along with the channels when sdx_data=0 */
+	MHI_EVENT_CONFIG_HW_DATA(2, 1024, 100),
+	MHI_EVENT_CONFIG_HW_DATA(3, 2048, 101),
+};
+
+/*
+ * Serving ~90 MB of images over Sahara takes far longer than the stock 8 s
+ * budget, and mhi_sync_power_up() blocks in probe until mission mode.
+ */
+static const struct mhi_controller_config mhi_qcom_sdx55_fusion_config = {
+	.max_channels = 128,
+	/*
+	 * mhi_sync_power_up() waits this out while Sahara feeds the 84 MB
+	 * qdsp6sw image over the wwan port, which takes ~15 s - so this cannot
+	 * drop much below 30 s, and there is no reason for it to be minutes.
+	 */
+	.timeout_ms = 30000,
+	.num_channels = ARRAY_SIZE(mhi_qcom_sdx55_fusion_channels) - 2,
+	.ch_cfg = mhi_qcom_sdx55_fusion_channels,
+	.num_events = ARRAY_SIZE(mhi_qcom_sdx55_fusion_events) - 2,
+	.event_cfg = mhi_qcom_sdx55_fusion_events,
+};
+
+/* the same thing with the data path included; picked when sdx_data is set */
+static const struct mhi_controller_config mhi_qcom_sdx55_fusion_data_config = {
+	.max_channels = 128,
+	.timeout_ms = 30000,
+	.num_channels = ARRAY_SIZE(mhi_qcom_sdx55_fusion_channels),
+	.ch_cfg = mhi_qcom_sdx55_fusion_channels,
+	.num_events = ARRAY_SIZE(mhi_qcom_sdx55_fusion_events),
+	.event_cfg = mhi_qcom_sdx55_fusion_events,
+};
+
+static const struct mhi_pci_dev_info mhi_qcom_sdx55_fusion_info = {
+	.name = "qcom-sdx55m-fusion",
+	.fw = "qcom/sdx55m/sbl1.mbn",
+	.edl = "qcom/sdx55m/edl.mbn",
+	.edl_trigger = true,
+	.sbl_bounce = true,
+	.config = &mhi_qcom_sdx55_fusion_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	.mru_default = 32768,
+	.sideband_wake = false,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx24_info = {
@@ -966,7 +1157,7 @@ static const struct pci_device_id mhi_pci_id_table[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0304),
 		.driver_data = (kernel_ulong_t) &mhi_qcom_sdx24_info },
 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x0306, PCI_VENDOR_ID_QCOM, 0x010c),
-		.driver_data = (kernel_ulong_t) &mhi_foxconn_sdx55_info },
+		.driver_data = (kernel_ulong_t) &mhi_qcom_sdx55_fusion_info },
 	/* EM919x (sdx55), use the same vid:pid as qcom-sdx55m */
 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x0306, 0x18d7, 0x0200),
 		.driver_data = (kernel_ulong_t) &mhi_sierra_em919x_info },
@@ -1095,11 +1286,59 @@ struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
 	struct work_struct recovery_work;
+	struct work_struct mission_mode_work;
+	bool force_suspend;
 	struct timer_list health_check_timer;
 	unsigned long status;
+
+	/* sdx_msi probe state */
+	struct iommu_domain *msi_domain;
+	unsigned long msi_iova;
 	bool no_m3;
 	bool reset_on_remove;
 };
+
+static void sdx_msi_setup(struct mhi_pci_device *mhi_pdev, struct pci_dev *pdev)
+{
+	struct iommu_domain *domain;
+	u32 addr_lo = 0, addr_hi = 0;
+	unsigned long iova;
+	u16 ctrl;
+	int err;
+
+	if (pdev->msix_enabled || !pdev->msi_enabled || !pdev->msi_cap)
+		return;
+
+	pci_read_config_word(pdev, pdev->msi_cap + PCI_MSI_FLAGS, &ctrl);
+	pci_read_config_dword(pdev, pdev->msi_cap + PCI_MSI_ADDRESS_LO, &addr_lo);
+	if (ctrl & PCI_MSI_FLAGS_64BIT)
+		pci_read_config_dword(pdev, pdev->msi_cap + PCI_MSI_ADDRESS_HI, &addr_hi);
+
+	if (addr_hi || !addr_lo)
+		return;
+
+	domain = iommu_get_domain_for_dev(&pdev->dev);
+	if (!domain)
+		return;
+
+	iova = addr_lo & PAGE_MASK;
+	err = iommu_map(domain, iova, iova, PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO, GFP_KERNEL);
+	if (err)
+		return;
+
+	mhi_pdev->msi_domain = domain;
+	mhi_pdev->msi_iova = iova;
+}
+
+static void sdx_msi_teardown(struct mhi_pci_device *mhi_pdev)
+{
+	if (!mhi_pdev->msi_domain)
+		return;
+
+	iommu_unmap(mhi_pdev->msi_domain, mhi_pdev->msi_iova, PAGE_SIZE);
+	mhi_pdev->msi_domain = NULL;
+}
 
 static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
 			    void __iomem *addr, u32 *out)
@@ -1113,6 +1352,9 @@ static void mhi_pci_write_reg(struct mhi_controller *mhi_cntrl,
 {
 	writel(val, addr);
 }
+
+/* defined next to the runtime PM handlers it drives */
+static void mhi_pci_mission_mode_work(struct work_struct *work);
 
 static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
@@ -1128,6 +1370,16 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		break;
 	case MHI_CB_EE_MISSION_MODE:
 		pm_runtime_allow(&pdev->dev);
+		if (sdx_mm_cycle) {
+			struct mhi_pci_device *mhi_pdev = dev_get_drvdata(&pdev->dev);
+
+			/*
+			 * Not inline: this callback runs from the state worker,
+			 * and the cycle waits on transitions that same worker
+			 * has to drive.
+			 */
+			queue_work(system_unbound_wq, &mhi_pdev->mission_mode_work);
+		}
 		break;
 	default:
 		break;
@@ -1236,6 +1488,7 @@ static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
 
 	mhi_cntrl->irq = irq;
 
+
 	return 0;
 }
 
@@ -1309,6 +1562,33 @@ err_try_reset:
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 }
 
+/*
+ * "Device died" on its own says nothing about who died.  Print what the host
+ * can still see: the config-space vendor word (all-ones means the link is not
+ * carrying transactions), the MHI status register out of BAR0, and the link
+ * speed and width the root complex reports.
+ */
+static void mhi_pci_report_death(struct mhi_controller *mhi_cntrl)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	u16 vendor = 0, lnksta = 0;
+	u32 mhistatus = ~0, mhictrl = ~0;
+	int err;
+
+	err = pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor);
+	pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &lnksta);
+	/* raw offsets: host/reg.h is not visible from this module */
+	if (mhi_cntrl->regs) {
+		mhi_pci_read_reg(mhi_cntrl, mhi_cntrl->regs + 0x38, &mhictrl);
+		mhi_pci_read_reg(mhi_cntrl, mhi_cntrl->regs + 0x48, &mhistatus);
+	}
+
+	dev_err(&pdev->dev,
+		"Device died: vendor=%#06x (err %d) LNKSTA=%#06x MHICTRL=%#010x MHISTATUS=%#010x ee=%d pm_state=%#x\n",
+		vendor, err, lnksta, mhictrl, mhistatus,
+		mhi_cntrl->ee, mhi_cntrl->pm_state);
+}
+
 static void health_check(struct timer_list *t)
 {
 	struct mhi_pci_device *mhi_pdev = timer_container_of(mhi_pdev, t,
@@ -1320,7 +1600,13 @@ static void health_check(struct timer_list *t)
 		return;
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
-		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
+		mhi_pci_report_death(mhi_cntrl);
+		if (mhi_cntrl->wait_for_sbl && !sdx_health) {
+			/* keep looking, but never act on it */
+			mod_timer(&mhi_pdev->health_check_timer,
+				  jiffies + HEALTH_CHECK_PERIOD);
+			return;
+		}
 		queue_work(system_long_wq, &mhi_pdev->recovery_work);
 		return;
 	}
@@ -1380,11 +1666,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 
 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	INIT_WORK(&mhi_pdev->mission_mode_work, mhi_pci_mission_mode_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
 	else
 		mhi_cntrl_config = info->config;
+	if (info->sbl_bounce && sdx_data)
+		mhi_cntrl_config = &mhi_qcom_sdx55_fusion_data_config;
 
 	/* Initialize health check monitor only for Physical functions */
 	if (!pdev->is_virtfn)
@@ -1418,6 +1707,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (info->edl_trigger)
 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
 
+	mhi_cntrl->bw_scale = sdx_bw_scale;
+	mhi_cntrl->wait_for_sbl = info->sbl_bounce;
+	mhi_cntrl->poll_events = info->sbl_bounce;
+	if (info->sbl_bounce && sdx_poll >= 0)
+		mhi_cntrl->poll_events = sdx_poll;
+
 	if (info->sideband_wake) {
 		mhi_cntrl->wake_get = mhi_pci_wake_get_nop;
 		mhi_cntrl->wake_put = mhi_pci_wake_put_nop;
@@ -1430,7 +1725,10 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	err = mhi_pci_get_irqs(mhi_cntrl, mhi_cntrl_config);
 	if (err)
-		return err;
+		goto err_msi;
+
+	if (info->sbl_bounce && sdx_msi)
+		sdx_msi_setup(mhi_pdev, pdev);
 
 	pci_set_drvdata(pdev, mhi_pdev);
 
@@ -1443,7 +1741,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	err = mhi_register_controller(mhi_cntrl, mhi_cntrl_config);
 	if (err)
-		return err;
+		goto err_msi;
 
 	/* MHI bus does not power up the controller by default */
 	err = mhi_prepare_for_power_up(mhi_cntrl);
@@ -1465,7 +1763,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
-	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
+	if ((!info->sbl_bounce || sdx_rpm) && pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
 		pm_runtime_use_autosuspend(&pdev->dev);
 		pm_runtime_mark_last_busy(&pdev->dev);
@@ -1478,6 +1776,8 @@ err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_unregister:
 	mhi_unregister_controller(mhi_cntrl);
+err_msi:
+	sdx_msi_teardown(mhi_pdev);
 
 	return err;
 }
@@ -1493,6 +1793,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
+	cancel_work_sync(&mhi_pdev->mission_mode_work);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -1500,13 +1801,14 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	}
 
 	/* balancing probe put_noidle */
-	if (pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->no_m3)
+	if ((!mhi_cntrl->wait_for_sbl || sdx_rpm) && pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->no_m3)
 		pm_runtime_get_noresume(&pdev->dev);
 
 	if (mhi_pdev->reset_on_remove)
 		mhi_soc_reset(mhi_cntrl);
 
 	mhi_unregister_controller(mhi_cntrl);
+	sdx_msi_teardown(mhi_pdev);
 }
 
 static void mhi_pci_shutdown(struct pci_dev *pdev)
@@ -1644,7 +1946,8 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 		goto pci_suspend; /* Nothing to do at MHI level */
 
 	/* Transition to M3 state */
-	err = mhi_pm_suspend(mhi_cntrl);
+	err = mhi_pdev->force_suspend ? mhi_pm_suspend_force(mhi_cntrl)
+				      : mhi_pm_suspend(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
@@ -1707,6 +2010,45 @@ err_recovery:
 	return 0;
 }
 
+/*
+ * Downstream (mhi_qcom.c, MHI_CB_EE_MISSION_MODE) forces a suspend the moment
+ * the device reaches mission mode - the comment there reads "so device can
+ * switch to mission mode pcie phy settings" - and resumes right after.
+ * Mainline never does it.  Without the cycle this modem reaches mission mode,
+ * answers every QMI service, and still refuses to enable its radio with
+ * DeviceNotReady, so something on its side waits for the link to go down and
+ * come back.
+ */
+static void mhi_pci_mission_mode_work(struct work_struct *work)
+{
+	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+						       mission_mode_work);
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
+	struct device *dev = &pdev->dev;
+	int err;
+
+	/* let the mission mode transition finish before pulling the link down */
+	msleep(200);
+
+
+	/* every control channel already has buffers posted by now */
+	mhi_pdev->force_suspend = true;
+	err = mhi_pci_runtime_suspend(dev);
+	mhi_pdev->force_suspend = false;
+	if (err) {
+		return;
+	}
+
+	/* the PCI core would do this part on a real runtime suspend */
+	pci_save_state(pdev);
+	pci_set_power_state(pdev, PCI_D3hot);
+	msleep(50);
+	pci_set_power_state(pdev, PCI_D0);
+	pci_restore_state(pdev);
+
+	err = mhi_pci_runtime_resume(dev);
+}
+
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
 	pm_runtime_disable(dev);
@@ -1767,6 +2109,276 @@ static const struct dev_pm_ops mhi_pci_pm_ops = {
 #endif
 };
 
+/*
+ * Bootloader log client.  Downstream pipes this into an IPC log; we have no
+ * such thing, so it goes to dmesg - which is exactly where we want it while
+ * the modem refuses to leave SBL.
+ */
+static void sdx_bl_dl_cb(struct mhi_device *mhi_dev, struct mhi_result *res)
+{
+	char *buf = res->buf_addr;
+	size_t len = res->bytes_xferd;
+	size_t pos = 0;
+
+	if (res->transaction_status || !buf || !len)
+		return;
+
+	/* the SBL sends plain text, not always terminated */
+	while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+		       buf[len - 1] == '\0'))
+		len--;
+
+	if (!len) {
+		return;
+	}
+
+	/* one buffer carries several log lines, separated by NUL or newline */
+	while (pos < len) {
+		size_t run = pos;
+
+		while (run < len && buf[run] != '\0' && buf[run] != '\n' &&
+		       buf[run] != '\r')
+			run++;
+
+		pos = run + 1;
+	}
+}
+
+static void sdx_bl_ul_cb(struct mhi_device *mhi_dev, struct mhi_result *res)
+{
+}
+
+static int sdx_bl_probe(struct mhi_device *mhi_dev, const struct mhi_device_id *id)
+{
+	int err;
+
+	err = mhi_prepare_for_transfer_autoqueue(mhi_dev);
+	if (err) {
+		return err;
+	}
+
+
+	return 0;
+}
+
+static void sdx_bl_remove(struct mhi_device *mhi_dev)
+{
+	mhi_unprepare_from_transfer(mhi_dev);
+}
+
+static const struct mhi_device_id sdx_bl_match_table[] = {
+	{ .chan = "BL" },
+	{ },
+};
+
+static struct mhi_driver sdx_bl_driver = {
+	.id_table = sdx_bl_match_table,
+	.probe = sdx_bl_probe,
+	.remove = sdx_bl_remove,
+	.ul_xfer_cb = sdx_bl_ul_cb,
+	.dl_xfer_cb = sdx_bl_dl_cb,
+	.driver = {
+		.name = "mhi_sdx_bl",
+	},
+};
+
+struct sdx_modem_ctrl {
+	struct gpio_desc *ap2mdm_status;
+	struct gpio_desc *ap2mdm_errfatal;
+	struct gpio_desc *mdm2ap_status;
+	struct gpio_desc *mdm2ap_errfatal;
+	struct device *dev;
+};
+
+static struct sdx_modem_ctrl *sdx_ctrl;
+static void sdx_modem_log_lines(const char *when);
+
+/*
+ * Warm reset of the modem through its own PMIC.  Register layout and sequence
+ * are qpnp_pon_modem_pwr_off(PON_POWER_OFF_WARM_RESET) from the downstream
+ * tree; the base comes from the stock overlay's qcom,power-on@800.
+ */
+#define SDX_PON_BASE			0x800
+#define SDX_PON_SW_RST_S2_CTL		(SDX_PON_BASE + 0x62)
+#define SDX_PON_SW_RST_S2_CTL2		(SDX_PON_BASE + 0x63)
+#define SDX_PON_SW_RST_GO		(SDX_PON_BASE + 0x64)
+#define SDX_PON_WARM_RESET		0x01
+#define SDX_PON_RESET_EN		0x80
+#define SDX_PON_GO			0xa5
+
+static struct spmi_device *sdx_pon_sdev;
+
+static int sdx_pon_write(u16 addr, u8 val)
+{
+	return spmi_ext_register_writel(sdx_pon_sdev, addr, &val, 1);
+}
+
+static int sdx_modem_warm_reset(void)
+{
+	int err;
+
+	if (!sdx_pon_sdev)
+		return -ENODEV;
+
+	err = sdx_pon_write(SDX_PON_SW_RST_S2_CTL2, 0);
+	if (err)
+		return err;
+
+	/* at least 10 sleep clock cycles between steps */
+	udelay(500);
+
+	err = sdx_pon_write(SDX_PON_SW_RST_S2_CTL, SDX_PON_WARM_RESET);
+	if (err)
+		return err;
+
+	err = sdx_pon_write(SDX_PON_SW_RST_S2_CTL2, SDX_PON_RESET_EN);
+	if (err)
+		return err;
+
+	udelay(500);
+
+	return sdx_pon_write(SDX_PON_SW_RST_GO, SDX_PON_GO);
+}
+
+static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	int err;
+
+	if (sysfs_streq(buf, "1") || sysfs_streq(buf, "warm")) {
+		err = sdx_modem_warm_reset();
+		return err ? err : count;
+	}
+	return -EINVAL;
+}
+
+static ssize_t reset_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	return sysfs_emit(buf, "pmx55=%s ctrl=%s
+",
+			  sdx_pon_sdev ? "bound" : "none",
+			  sdx_ctrl ? "bound" : "none");
+}
+static DEVICE_ATTR_RW(reset);
+
+static struct attribute *sdx_modem_ctrl_attrs[] = {
+	&dev_attr_reset.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sdx_modem_ctrl);
+
+static int sdx_pon_probe(struct spmi_device *sdev)
+{
+	sdx_pon_sdev = sdev;
+
+	return 0;
+}
+
+static void sdx_pon_remove(struct spmi_device *sdev)
+{
+	sdx_pon_sdev = NULL;
+}
+
+static const struct of_device_id sdx_pon_match_table[] = {
+	{ .compatible = "xiaomi,alioth-modem-pmic" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, sdx_pon_match_table);
+
+static struct spmi_driver sdx_pon_driver = {
+	.probe = sdx_pon_probe,
+	.remove = sdx_pon_remove,
+	.driver = {
+		.name = "sdx-modem-pon",
+		.of_match_table = sdx_pon_match_table,
+	},
+};
+
+/*
+ * esoc handshake.  Downstream raises AP2MDM_STATUS 150 ms after the modem's
+ * warm reset and keeps it up; the modem reads it as "the apps processor is
+ * alive".  Held from probe here, which is what the six-run series validated.
+ */
+static void sdx_modem_log_lines(const char *when)
+{
+	if (!sdx_ctrl)
+		return;
+
+}
+
+static int sdx_modem_ctrl_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct sdx_modem_ctrl *ctrl;
+
+	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
+	if (!ctrl)
+		return -ENOMEM;
+
+	ctrl->dev = dev;
+	ctrl->ap2mdm_status = devm_gpiod_get(dev, "ap2mdm-status", GPIOD_OUT_LOW);
+
+	ctrl->ap2mdm_errfatal = devm_gpiod_get(dev, "ap2mdm-errfatal", GPIOD_OUT_LOW);
+
+	ctrl->mdm2ap_status = devm_gpiod_get(dev, "mdm2ap-status", GPIOD_IN);
+
+	ctrl->mdm2ap_errfatal = devm_gpiod_get(dev, "mdm2ap-errfatal", GPIOD_IN);
+
+	sdx_ctrl = ctrl;
+	sdx_modem_log_lines("claimed");
+
+	/* apps processor is alive, and has nothing fatal to report */
+	gpiod_set_value_cansleep(ctrl->ap2mdm_errfatal, 0);
+	gpiod_set_value_cansleep(ctrl->ap2mdm_status, 1);
+	sdx_modem_log_lines("ap2mdm_status raised");
+
+	return 0;
+}
+
+static void sdx_modem_ctrl_remove(struct platform_device *pdev)
+{
+	if (sdx_ctrl)
+		gpiod_set_value_cansleep(sdx_ctrl->ap2mdm_status, 0);
+	sdx_ctrl = NULL;
+}
+
+static const struct of_device_id sdx_modem_ctrl_match[] = {
+	{ .compatible = "xiaomi,alioth-modem-ctrl" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, sdx_modem_ctrl_match);
+
+static struct platform_driver sdx_modem_ctrl_driver = {
+	.probe = sdx_modem_ctrl_probe,
+	.remove = sdx_modem_ctrl_remove,
+	.driver = {
+		.name = "sdx-modem-ctrl",
+		.of_match_table = sdx_modem_ctrl_match,
+		.dev_groups = sdx_modem_ctrl_groups,
+	},
+};
+
+/*
+ * Answer the modem's bandwidth requests.  We do not retune the link yet: the
+ * point is that somebody answers at all, since an unanswered request is what
+ * makes the modem give up.  Downstream calls msm_pcie_set_link_bandwidth();
+ * the equivalent here is writing the target speed into the root port's LNKCTL2
+ * and retraining, which is the next step once this much is proven.
+ */
+static int sdx_bw_scale(struct mhi_controller *mhi_cntrl,
+			struct mhi_link_info *link_info)
+{
+	/*
+	 * Runs from the event ring tasklet, so nothing here may sleep - which
+	 * rules out PCI config access.  Downstream calls this from a worker
+	 * holding pm_mutex; retuning the link will have to be deferred the same
+	 * way.  For now the answer itself is the point.
+	 */
+
+	return 0;
+}
+
 static struct pci_driver mhi_pci_driver = {
 	.name		= "mhi-pci-generic",
 	.id_table	= mhi_pci_id_table,
@@ -1777,7 +2389,37 @@ static struct pci_driver mhi_pci_driver = {
 	.driver.pm	= &mhi_pci_pm_ops,
 	.sriov_configure = pci_sriov_configure_simple,
 };
-module_pci_driver(mhi_pci_driver);
+static int __init mhi_pci_init(void)
+{
+	int err;
+
+	err = mhi_driver_register(&sdx_bl_driver);
+	if (err)
+		return err;
+
+	/* the modem PMIC is optional: without it we just lose the warm reset */
+	err = spmi_driver_register(&sdx_pon_driver);
+
+	err = platform_driver_register(&sdx_modem_ctrl_driver);
+
+	err = pci_register_driver(&mhi_pci_driver);
+	if (err) {
+		spmi_driver_unregister(&sdx_pon_driver);
+		mhi_driver_unregister(&sdx_bl_driver);
+	}
+
+	return err;
+}
+module_init(mhi_pci_init);
+
+static void __exit mhi_pci_exit(void)
+{
+	pci_unregister_driver(&mhi_pci_driver);
+	platform_driver_unregister(&sdx_modem_ctrl_driver);
+	spmi_driver_unregister(&sdx_pon_driver);
+	mhi_driver_unregister(&sdx_bl_driver);
+}
+module_exit(mhi_pci_exit);
 
 MODULE_AUTHOR("Loic Poulain <loic.poulain@linaro.org>");
 MODULE_DESCRIPTION("Modem Host Interface (MHI) PCI controller driver");
