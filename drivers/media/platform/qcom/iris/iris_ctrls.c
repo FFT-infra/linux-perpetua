@@ -156,6 +156,10 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
 		return LAYER5_BITRATE_HEVC;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		return REQUEST_SYNC_FRAME;
+	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE:
+		return DISPLAY_DELAY_ENABLE;
+	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
+		return DISPLAY_DELAY;
 	default:
 		return INST_FW_CAP_MAX;
 	}
@@ -301,6 +305,10 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
 		return V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L5_BR;
 	case REQUEST_SYNC_FRAME:
 		return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
+	case DISPLAY_DELAY_ENABLE:
+		return V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
+	case DISPLAY_DELAY:
+		return V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
 	default:
 		return 0;
 	}
@@ -731,6 +739,26 @@ int iris_set_bitrate_gen2(struct iris_inst *inst, enum platform_inst_fw_cap_type
 				     &bitrate, sizeof(u32));
 }
 
+int iris_set_display_delay_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	u32 order;
+
+	if (!(inst->fw_caps[DISPLAY_DELAY_ENABLE].flags & CAP_FLAG_CLIENT_SET))
+		return 0;
+	if (!inst->fw_caps[DISPLAY_DELAY_ENABLE].value || inst->fw_caps[DISPLAY_DELAY].value)
+		return 0;
+
+	order = HFI_OUTPUT_ORDER_DECODE;
+
+	return hfi_ops->session_set_property(inst, hfi_id,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_U32_ENUM,
+					     &order, sizeof(order));
+}
+
 int iris_set_peak_bitrate(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
@@ -1045,6 +1073,57 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 				     iris_get_port_info(inst, cap_id),
 				     HFI_PAYLOAD_32_PACKED,
 				     &hfi_val, sizeof(u32));
+}
+
+int iris_set_frame_qp_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	bool h264 = inst->codec == V4L2_PIX_FMT_H264;
+	enum platform_inst_fw_cap_type i_cap = h264 ? I_FRAME_QP_H264 : I_FRAME_QP_HEVC;
+	enum platform_inst_fw_cap_type p_cap = h264 ? P_FRAME_QP_H264 : P_FRAME_QP_HEVC;
+	enum platform_inst_fw_cap_type b_cap = h264 ? B_FRAME_QP_H264 : B_FRAME_QP_HEVC;
+	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	struct hfi_quantization_v2 quant = {0};
+	u32 i_qp, p_qp, b_qp;
+	struct vb2_queue *q;
+	bool rc_off;
+
+	rc_off = !inst->fw_caps[FRAME_RC_ENABLE].value ||
+		 inst->hfi_rc_type == HFI_RATE_CONTROL_OFF;
+
+	q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	if (vb2_is_streaming(q)) {
+		if (!rc_off)
+			return 0;
+	} else if (cap_id != i_cap) {
+		return 0;
+	}
+
+	if (rc_off) {
+		quant.enable = BIT(0) | BIT(1) | BIT(2);
+	} else {
+		if (inst->fw_caps[i_cap].flags & CAP_FLAG_CLIENT_SET)
+			quant.enable |= BIT(0);
+		if (inst->fw_caps[p_cap].flags & CAP_FLAG_CLIENT_SET)
+			quant.enable |= BIT(1);
+		if (inst->fw_caps[b_cap].flags & CAP_FLAG_CLIENT_SET)
+			quant.enable |= BIT(2);
+		if (!quant.enable)
+			return 0;
+	}
+
+	i_qp = inst->fw_caps[i_cap].value;
+	p_qp = inst->fw_caps[p_cap].value;
+	b_qp = inst->fw_caps[b_cap].value;
+
+	quant.layer_id = 0xFF;
+	quant.qp_packed = (i_qp & 0xff) | ((p_qp & 0xff) << 8) | ((b_qp & 0xff) << 16);
+
+	return hfi_ops->session_set_property(inst, hfi_id,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_STRUCTURE,
+					     &quant, sizeof(quant));
 }
 
 int iris_set_qp_range(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)

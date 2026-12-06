@@ -640,6 +640,28 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(*entropy);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER: {
+		u32 *in = pdata;
+
+		switch (*in) {
+		case HFI_OUTPUT_ORDER_DECODE:
+		case HFI_OUTPUT_ORDER_DISPLAY:
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		packet->data[1] = *in;
+		packet->shdr.hdr.size += sizeof(u32);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP: {
+		struct hfi_quantization_v2 *in = pdata, *quant = prop_data;
+
+		*quant = *in;
+		packet->shdr.hdr.size += sizeof(*quant);
+		break;
+	}
 	case HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2: {
 		struct hfi_quantization_range_v2 *range = prop_data;
 		struct hfi_quantization_range_v2 *in = pdata;
