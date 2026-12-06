@@ -699,8 +699,8 @@ static void qrtr_ns_worker(struct work_struct *work)
 		}
 
 		if (ret < 0)
-			pr_err_ratelimited("failed while handling packet from %d:%d",
-			       sq.sq_node, sq.sq_port);
+			pr_debug("failed while handling packet cmd=%u from %d:%d: %d\n",
+				 cmd, sq.sq_node, sq.sq_port, ret);
 	}
 
 	kfree(recv_buf);
