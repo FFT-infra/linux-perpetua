@@ -47,7 +47,7 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
-		bootargs = "rdinit=/init panic=10 console=tty0 loglevel=7 fw_devlink.sync_state=timeout";
+		bootargs = "rdinit=/init panic=10 console=tty0 loglevel=7 fw_devlink.sync_state=timeout modprobe.blacklist=mhi_pci_generic";
 
 		fdt-handoff {
 			stock-compatible = "qcom,kona-mtp", "qcom,kona";
