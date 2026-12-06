@@ -527,7 +527,6 @@
 
 		port@1 {
 			csiphy1_ep: endpoint {
-				status = "disabled";
 				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
@@ -572,6 +571,9 @@
 		compatible = "dongwoon,dw9800";
 		reg = <0x0c>;
 
+		dongwoon,sac-mode = <2>;
+		dongwoon,vcm-prescale = <0x61>;
+
 		vin-supply = <&vreg_l5c_1p8>;
 		vdd-supply = <&vreg_l7c_2p85>;
 	};
@@ -579,8 +581,6 @@
 	imx582@10 {
 		compatible = "sony,imx582";
 		reg = <0x10>;
-		/* No mainline IMX582 sensor driver is available yet. */
-		status = "disabled";
 
 		clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		clock-names = "mclk";
@@ -588,7 +588,7 @@
 		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		assigned-clock-rates = <19200000>;
 
-		reset-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
 
 		vio-supply = <&vreg_l5c_1p8>;
 		vana-supply = <&vreg_l7p>;
@@ -606,7 +606,7 @@
 		port {
 			cam_imx582_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <720000000>;
+				link-frequencies = /bits/ 64 <597600000>;
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
@@ -625,6 +625,7 @@
 	s5k5e9_vcm: dw9800@c {
 		compatible = "dongwoon,dw9800";
 		reg = <0x0c>;
+		status = "disabled";
 
 		vin-supply = <&vreg_l5c_1p8>;
 		vdd-supply = <&vreg_l7c_2p85>;
