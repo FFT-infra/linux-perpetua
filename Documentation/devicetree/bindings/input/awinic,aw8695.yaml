@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/awinic,aw8695.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Awinic AW8695 and AW8697 LRA Haptic Driver
+
+maintainers:
+  - phxinyang <phxinyang@users.noreply.github.com>
+
+description: |
+  The Awinic AW8695 and AW8697 are I2C high-voltage Linear Resonant Actuator
+  (LRA) haptic drivers with integrated boost converter and continuous/RAM
+  waveform playback.
+
+properties:
+  compatible:
+    enum:
+      - awinic,aw8695
+      - awinic,aw8697
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  awinic,f0-preset:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Preset resonant frequency of the LRA in tenths of a Hz (e.g. 1700 for 170.0 Hz).
+    default: 1700
+
+  awinic,f0-coefficient:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Calibration coefficient for computing F_PRE from f0-preset.
+    default: 260
+
+  awinic,drive-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum continuous drive level register value (0..127).
+    default: 38
+
+  awinic,drive-level-overdrive:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Continuous overdrive level register value (0..127).
+    default: 50
+
+  awinic,boost-microvolt:
+    description: Target boost converter voltage in microvolts (6000000..10800000).
+    minimum: 6000000
+    maximum: 10800000
+    default: 8500000
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        haptic@5a {
+            compatible = "awinic,aw8697";
+            reg = <0x5a>;
+            interrupt-parent = <&tlmm>;
+            interrupts = <129 IRQ_TYPE_EDGE_FALLING>;
+            reset-gpios = <&tlmm 130 GPIO_ACTIVE_LOW>;
+            awinic,f0-preset = <1700>;
+            awinic,boost-microvolt = <8500000>;
+        };
+    };
