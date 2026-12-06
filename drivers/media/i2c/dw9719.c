@@ -103,6 +103,7 @@ struct dw9719_device {
 	struct device *dev;
 	struct regmap *regmap;
 	struct regulator *regulator;
+	struct regulator *vin;
 	enum dw9719_model model;
 	u32 mode_low_bits;
 	u32 sac_mode;
@@ -124,7 +125,10 @@ static int dw9719_power_down(struct dw9719_device *dw9719)
 	 */
 	if (cci_write(dw9719->regmap, reg_pwr, DW9719_SHUTDOWN, NULL))
 		dev_err(dw9719->dev, "Error writing to power register\n");
-	return regulator_disable(dw9719->regulator);
+	regulator_disable(dw9719->regulator);
+	if (dw9719->vin)
+		return regulator_disable(dw9719->vin);
+	return 0;
 }
 
 static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
@@ -134,9 +138,18 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 	int ret;
 	int err;
 
+	if (dw9719->vin) {
+		ret = regulator_enable(dw9719->vin);
+		if (ret)
+			return ret;
+	}
+
 	ret = regulator_enable(dw9719->regulator);
-	if (ret)
+	if (ret) {
+		if (dw9719->vin)
+			regulator_disable(dw9719->vin);
 		return ret;
+	}
 
 	/*
 	 * Need 100us to transition from SHUTDOWN to STANDBY.
@@ -430,6 +443,14 @@ static int dw9719_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(dw9719->regulator),
 				     "getting regulator\n");
 
+	dw9719->vin = devm_regulator_get_optional(&client->dev, "vin");
+	if (IS_ERR(dw9719->vin)) {
+		if (PTR_ERR(dw9719->vin) != -ENODEV)
+			return dev_err_probe(&client->dev, PTR_ERR(dw9719->vin),
+					     "getting vin regulator\n");
+		dw9719->vin = NULL;
+	}
+
 	v4l2_i2c_subdev_init(&dw9719->sd, client, &dw9719_ops);
 	dw9719->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	dw9719->sd.internal_ops = &dw9719_internal_ops;
@@ -501,6 +522,7 @@ static const struct i2c_device_id dw9719_id_table[] = {
 	{ .name = "dw9718s", .driver_data = (kernel_ulong_t)DW9718S },
 	{ .name = "dw9719", .driver_data = (kernel_ulong_t)DW9719 },
 	{ .name = "dw9761", .driver_data = (kernel_ulong_t)DW9761 },
+	{ .name = "dw9800", .driver_data = (kernel_ulong_t)DW9800K },
 	{ .name = "dw9800k", .driver_data = (kernel_ulong_t)DW9800K },
 	{ .name = "gt9772", .driver_data = (kernel_ulong_t)GT9772 },
 	{ }
@@ -511,6 +533,7 @@ static const struct of_device_id dw9719_of_table[] = {
 	{ .compatible = "dongwoon,dw9718s", .data = (const void *)DW9718S },
 	{ .compatible = "dongwoon,dw9719", .data = (const void *)DW9719 },
 	{ .compatible = "dongwoon,dw9761", .data = (const void *)DW9761 },
+	{ .compatible = "dongwoon,dw9800", .data = (const void *)DW9800K },
 	{ .compatible = "dongwoon,dw9800k", .data = (const void *)DW9800K },
 	{ .compatible = "giantec,gt9772", .data = (const void *)GT9772 },
 	{ }
