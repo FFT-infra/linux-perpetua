@@ -543,6 +543,15 @@
 				remote-endpoint = <&cam_imx355_ep>;
 			};
 		};
+
+		port@4 {
+			csiphy4_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				remote-endpoint = <&cam_s5k3t2_ep>;
+			};
+		};
 	};
 };
 
@@ -700,14 +709,41 @@
 };
 
 &cci1_i2c1 {
-	/* DPHY S5K3T2 @ 0x10 */
-
 	s5k3t2_eeprom: eeprom@51 {
 		compatible = "puya,p24c64f",
 			     "atmel,24c64";
 		reg = <0x51>;
 		vcc-supply = <&vreg_l5c_1p8>;
 		read-only;
+	};
+
+	s5k3t2@10 {
+		compatible = "samsung,s5k3t2";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+
+		vdda-supply = <&vreg_l5p>;
+		vddd-supply = <&vreg_l1p>;
+		vddio-supply = <&vreg_l5c_1p8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_s5k3t2_default>;
+
+		orientation = <0>;
+		rotation = <270>;
+
+		port {
+			cam_s5k3t2_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <448000000>;
+				remote-endpoint = <&csiphy4_ep>;
+			};
+		};
 	};
 };
 
@@ -1479,6 +1515,22 @@
 
 		mclk2-pins {
 			pins = "gpio96";
+			function = "cam_mclk";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	cam_s5k3t2_default: cam-s5k3t2-default-state {
+		rst-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		mclk3-pins {
+			pins = "gpio97";
 			function = "cam_mclk";
 			drive-strength = <2>;
 			bias-disable;
