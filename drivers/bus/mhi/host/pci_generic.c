@@ -1812,6 +1812,20 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 
 static void mhi_pci_shutdown(struct pci_dev *pdev)
 {
+	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (mhi_cntrl->wait_for_sbl) {
+		if (!pdev->is_virtfn)
+			timer_delete_sync(&mhi_pdev->health_check_timer);
+		cancel_work_sync(&mhi_pdev->recovery_work);
+		cancel_work_sync(&mhi_pdev->mission_mode_work);
+		if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+			mhi_power_down(mhi_cntrl, false);
+			mhi_unprepare_after_power_down(mhi_cntrl);
+		}
+		return;
+	}
 	mhi_pci_remove(pdev);
 	pci_set_power_state(pdev, PCI_D3hot);
 }
