@@ -141,9 +141,12 @@
 #define SW_CLEAR_FLUSH_MODE			BIT(10)
 #define FLUSH_MODE				BIT(11)
 
+static struct workqueue_struct *qcom_pcie_recover_wq;
+
 /* PARF_INT_ALL_{STATUS/CLEAR/MASK} register fields */
 #define INT_ALL_LINK_DOWN			1
 #define PARF_INT_ALL_LINK_DOWN			BIT(INT_ALL_LINK_DOWN)
+#define PARF_INT_ALL_LINK_UP			BIT(13)
 #define PARF_INT_MSI_DEV_0_7			GENMASK(30, 23)
 
 /* PARF_NO_SNOOP_OVERRIDE register fields */
@@ -307,6 +310,11 @@ struct qcom_pcie {
 	struct dentry *debugfs;
 	struct list_head ports;
 	struct gpio_desc *reset;
+	struct work_struct recover_work;
+	struct dentry *recover_dbg;
+	bool recover_manual;
+	unsigned int link_down_count;
+	unsigned int recover_count;
 	int global_irq;
 	bool use_pm_opp;
 	int drv_id;			/* PCIe DRV device id, <0 without */
@@ -1858,7 +1866,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	 * non-sticky.
 	 */
 	if (pcie->global_irq)
-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_ALL_LINK_UP | PARF_INT_MSI_DEV_0_7,
 				pcie->parf + PARF_INT_ALL_MASK);
 
 	qcom_pcie_start_link(pci);
@@ -1912,6 +1920,62 @@ static void qcom_pcie_init_debugfs(struct qcom_pcie *pcie)
 				    qcom_pcie_link_transition_count);
 }
 
+static void qcom_pcie_recover_work(struct work_struct *work)
+{
+	struct qcom_pcie *pcie = container_of(work, struct qcom_pcie, recover_work);
+	struct dw_pcie *pci = pcie->pci;
+	struct dw_pcie_rp *pp = &pci->pp;
+	struct pci_dev *pdev, *tmp;
+	int ret;
+
+	pcie->recover_count++;
+	if (!pp->bridge || !pp->bridge->bus)
+		return;
+
+	qcom_pcie_start_link(pci);
+	ret = dw_pcie_wait_for_link(pci);
+	if (ret) {
+		pci_lock_rescan_remove();
+		list_for_each_entry_safe(pdev, tmp, &pp->bridge->bus->devices, bus_list)
+			pci_stop_and_remove_bus_device(pdev);
+		pci_unlock_rescan_remove();
+
+		qcom_ep_reset_assert(pcie);
+		msleep(100);
+		qcom_ep_reset_deassert(pcie);
+		qcom_pcie_start_link(pci);
+		ret = dw_pcie_wait_for_link(pci);
+	}
+
+	if (ret && pcie->recover_manual) {
+		qcom_pcie_host_deinit(pp);
+		ret = qcom_pcie_host_init(pp);
+		if (!ret) {
+			qcom_pcie_start_link(pci);
+			ret = dw_pcie_wait_for_link(pci);
+		}
+	}
+
+	if (ret)
+		return;
+
+	pci_lock_rescan_remove();
+	pci_rescan_bus(pp->bridge->bus);
+	pci_unlock_rescan_remove();
+	qcom_pcie_icc_opp_update(pcie);
+}
+
+static int qcom_pcie_recover_set(void *data, u64 val)
+{
+	struct qcom_pcie *pcie = data;
+
+	pcie->recover_manual = true;
+	queue_work(qcom_pcie_recover_wq, &pcie->recover_work);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(qcom_pcie_recover_fops, NULL, qcom_pcie_recover_set,
+			 "%llu\n");
+
 static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 {
 	struct qcom_pcie *pcie = data;
@@ -1923,11 +1987,19 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
 
 	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
+		pcie->link_down_count++;
 		dev_dbg(dev, "Received Link down event\n");
 		for_each_pci_bridge(port, pp->bridge->bus) {
 			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
 				pci_host_handle_link_down(port);
 		}
+	}
+
+	if (FIELD_GET(PARF_INT_ALL_LINK_UP, status)) {
+		pci_lock_rescan_remove();
+		pci_rescan_bus(pp->bridge->bus);
+		pci_unlock_rescan_remove();
+		qcom_pcie_icc_opp_update(pcie);
 	}
 
 	return IRQ_HANDLED;
@@ -2357,6 +2429,13 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 			pcie->wake_irq = irq;
 	}
 
+	INIT_WORK(&pcie->recover_work, qcom_pcie_recover_work);
+	if (!qcom_pcie_recover_wq) {
+		qcom_pcie_recover_wq = alloc_ordered_workqueue("qcom-pcie-recover", 0);
+		if (!qcom_pcie_recover_wq)
+			return -ENOMEM;
+	}
+
 	ret = dw_pcie_host_init(pp);
 	if (!ret && pcie->drv_id >= 0)
 		pp->bridge->suspend_keeps_link = 1;
@@ -2385,10 +2464,15 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 			goto err_host_deinit;
 		}
 
-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_ALL_LINK_UP | PARF_INT_MSI_DEV_0_7,
 				pcie->parf + PARF_INT_ALL_MASK);
 
 		pcie->global_irq = irq;
+		name = devm_kasprintf(dev, GFP_KERNEL, "qcom-pcie-recover-%d",
+				      pci_domain_nr(pp->bridge->bus));
+		if (name)
+			pcie->recover_dbg = debugfs_create_file(name, 0200, NULL,
+						pcie, &qcom_pcie_recover_fops);
 	}
 
 	qcom_pcie_icc_opp_update(pcie);
