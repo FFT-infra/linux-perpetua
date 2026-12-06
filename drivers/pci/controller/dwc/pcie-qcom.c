@@ -1940,9 +1940,9 @@ static void qcom_pcie_recover_work(struct work_struct *work)
 			pci_stop_and_remove_bus_device(pdev);
 		pci_unlock_rescan_remove();
 
-		qcom_ep_reset_assert(pcie);
+		qcom_pcie_perst_assert(pcie);
 		msleep(100);
-		qcom_ep_reset_deassert(pcie);
+		qcom_pcie_perst_deassert(pcie);
 		qcom_pcie_start_link(pci);
 		ret = dw_pcie_wait_for_link(pci);
 	}
