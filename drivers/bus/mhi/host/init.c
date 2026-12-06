@@ -465,6 +465,96 @@ error_alloc_chan_ctxt:
 	return ret;
 }
 
+/* Walk the capability list in the MHI register space, as downstream does */
+static int mhi_get_capability_offset(struct mhi_controller *mhi_cntrl,
+				     u32 capability, u32 *offset)
+{
+	u32 cur_cap, next_offset;
+	int ret;
+
+	ret = mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHI_MISC_OFFSET, offset);
+	if (ret)
+		return ret;
+
+	do {
+		if (*offset >= mhi_cntrl->reg_len)
+			return -ENXIO;
+
+		ret = mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, *offset, &cur_cap);
+		if (ret)
+			return ret;
+
+		next_offset = FIELD_GET(MHI_CAP_NEXT_CAP_MASK, cur_cap);
+		cur_cap = FIELD_GET(MHI_CAP_CAPID_MASK, cur_cap);
+
+		if (cur_cap == capability)
+			return 0;
+
+		*offset = next_offset;
+	} while (next_offset);
+
+	return -ENXIO;
+}
+
+static int mhi_get_er_index(struct mhi_controller *mhi_cntrl,
+			    enum mhi_er_data_type type)
+{
+	struct mhi_event *mhi_event = mhi_cntrl->mhi_event;
+	int i;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++)
+		if (mhi_event->data_type == type)
+			return mhi_event->er_index;
+
+	return -ENOENT;
+}
+
+/*
+ * The device asks the host to change the PCIe link bandwidth over a dedicated
+ * event ring, and waits for an answer.  Nothing answers unless the host says
+ * up front that it can, which is what this writes.
+ */
+static int mhi_init_bw_scale(struct mhi_controller *mhi_cntrl)
+{
+	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	u32 bw_cfg_offset, val;
+	int ret, er_index;
+
+	if (!mhi_cntrl->bw_scale) {
+		dev_dbg(dev, "No bandwidth scaling callback, skipping\n");
+		return -ENODEV;
+	}
+
+	ret = mhi_get_capability_offset(mhi_cntrl, MHI_BW_SCALE_CAP_ID,
+					&bw_cfg_offset);
+	if (ret) {
+		dev_info(dev, "Device does not offer bandwidth scaling\n");
+		return ret;
+	}
+
+	er_index = mhi_get_er_index(mhi_cntrl, MHI_ER_BW_SCALE);
+	if (er_index < 0) {
+		dev_warn(dev, "Device offers bandwidth scaling but no event ring is configured for it\n");
+		return er_index;
+	}
+
+	ret = mhi_get_channel_doorbell_offset(mhi_cntrl, &val);
+	if (ret)
+		return ret;
+
+	mhi_cntrl->bw_scale_db = mhi_cntrl->regs + val +
+				 (8 * MHI_BW_SCALE_CHAN_DB);
+
+	bw_cfg_offset += MHI_BW_SCALE_CFG_OFFSET;
+	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, bw_cfg_offset,
+		      MHI_BW_SCALE_SETUP(er_index));
+
+	dev_info(dev, "Bandwidth scaling on: cfg at %#x, event ring %d, doorbell +%#x\n",
+		 bw_cfg_offset, er_index, val + (8 * MHI_BW_SCALE_CHAN_DB));
+
+	return 0;
+}
+
 int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 {
 	u32 val;
@@ -579,6 +669,9 @@ int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 
 		mhi_event->ring.db_addr = base + val;
 	}
+
+	/* Tell the device we can answer its bandwidth requests */
+	mhi_init_bw_scale(mhi_cntrl);
 
 	/* Setup DB register for primary CMD rings */
 	mhi_cntrl->mhi_cmd[PRIMARY_CMD_RING].ring.db_addr = base + CRDB_LOWER;
@@ -745,6 +838,9 @@ static int parse_ev_cfg(struct mhi_controller *mhi_cntrl,
 			break;
 		case MHI_ER_CTRL:
 			mhi_event->process_event = mhi_process_ctrl_ev_ring;
+			break;
+		case MHI_ER_BW_SCALE:
+			mhi_event->process_event = mhi_process_bw_scale_ev_ring;
 			break;
 		default:
 			dev_err(dev, "Event Ring type not supported\n");
@@ -929,12 +1025,14 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 	    !mhi_cntrl->runtime_get || !mhi_cntrl->runtime_put ||
 	    !mhi_cntrl->status_cb || !mhi_cntrl->read_reg ||
 	    !mhi_cntrl->write_reg || !mhi_cntrl->nr_irqs ||
-	    !mhi_cntrl->irq || !mhi_cntrl->reg_len)
+	    !mhi_cntrl->irq || !mhi_cntrl->reg_len) {
 		return -EINVAL;
+	}
 
 	ret = parse_config(mhi_cntrl, config);
-	if (ret)
+	if (ret) {
 		return -EINVAL;
+	}
 
 	mhi_cntrl->mhi_cmd = kzalloc_objs(*mhi_cntrl->mhi_cmd, NR_OF_CMD_RINGS);
 	if (!mhi_cntrl->mhi_cmd) {
@@ -948,6 +1046,8 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 	spin_lock_init(&mhi_cntrl->transition_lock);
 	spin_lock_init(&mhi_cntrl->wlock);
 	INIT_WORK(&mhi_cntrl->st_worker, mhi_pm_st_worker);
+	INIT_WORK(&mhi_cntrl->bw_scale_work, mhi_bw_scale_work);
+	INIT_DELAYED_WORK(&mhi_cntrl->ev_poll_work, mhi_ev_poll_work);
 	init_waitqueue_head(&mhi_cntrl->state_event);
 
 	mhi_cntrl->hiprio_wq = alloc_ordered_workqueue("mhi_hiprio_wq", WQ_HIGHPRI);
@@ -1065,6 +1165,7 @@ void mhi_unregister_controller(struct mhi_controller *mhi_cntrl)
 	unsigned int i;
 
 	mhi_deinit_free_irq(mhi_cntrl);
+	cancel_work_sync(&mhi_cntrl->bw_scale_work);
 	mhi_destroy_debugfs(mhi_cntrl);
 
 	if (mhi_cntrl->edl_trigger)

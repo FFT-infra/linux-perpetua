@@ -558,6 +558,26 @@ skip_req_fw:
 		goto fw_load_ready_state;
 	}
 
+	/*
+	 * A flashless modem bounces the PCIe link the moment its SBL takes
+	 * over.  Everything we program before that is lost, so wait for the
+	 * device to come back and settle in SBL before touching MMIO.
+	 */
+	if (mhi_cntrl->wait_for_sbl) {
+		int i;
+
+		for (i = 0; i < 300; i++) {
+			u32 val = U32_MAX;
+
+			if (!mhi_read_reg(mhi_cntrl, mhi_cntrl->regs,
+					  MHISTATUS, &val) && val != U32_MAX &&
+			    mhi_get_exec_env(mhi_cntrl) == MHI_EE_SBL)
+				break;
+			msleep(100);
+		}
+
+	}
+
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	mhi_cntrl->dev_state = MHI_STATE_RESET;
 	write_unlock_irq(&mhi_cntrl->pm_lock);

@@ -167,12 +167,39 @@ static void mhi_toggle_dev_wake(struct mhi_controller *mhi_cntrl)
 }
 
 /* Handle device ready state transition */
+/*
+ * Some endpoints never raise an MSI for their event rings even though they do
+ * fill them in.  For those, walk the rings on a timer instead.
+ */
+void mhi_ev_poll_work(struct work_struct *work)
+{
+	struct mhi_controller *mhi_cntrl = container_of(to_delayed_work(work),
+						       struct mhi_controller,
+						       ev_poll_work);
+	int i;
+
+	if (!mhi_cntrl->mhi_ctxt ||
+	    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
+		return;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		struct mhi_event *mhi_event = &mhi_cntrl->mhi_event[i];
+
+		if (mhi_event->offload_ev)
+			continue;
+		mhi_irq_handler(0, mhi_event);
+	}
+
+	schedule_delayed_work(&mhi_cntrl->ev_poll_work, msecs_to_jiffies(2));
+}
+
 int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_event *mhi_event;
 	enum mhi_pm_state cur_state;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	u32 interval_us = 25000; /* poll register field every 25 milliseconds */
+	enum mhi_ee_type ee;
 	u32 timeout_ms;
 	int ret, i;
 
@@ -250,6 +277,23 @@ int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 	/* Set MHI to M0 state */
 	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M0);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
+
+	if (mhi_cntrl->poll_events)
+		schedule_delayed_work(&mhi_cntrl->ev_poll_work,
+				      msecs_to_jiffies(2));
+
+	/*
+	 * A device that switched EE before our event ring was live never got
+	 * its EE event delivered, and one found already past PBL will not send
+	 * another.  Re-read the environment and drive the transition by hand.
+	 */
+	ee = mhi_get_exec_env(mhi_cntrl);
+	if (ee == MHI_EE_SBL || (MHI_IN_MISSION_MODE(ee) && ee != mhi_cntrl->ee)) {
+		mhi_queue_state_transition(mhi_cntrl,
+					   ee == MHI_EE_SBL ?
+					   DEV_ST_TRANSITION_SBL :
+					   DEV_ST_TRANSITION_MISSION_MODE);
+	}
 
 	return 0;
 
@@ -804,6 +848,7 @@ void mhi_pm_st_worker(struct work_struct *work)
 
 		trace_mhi_pm_st_transition(mhi_cntrl, itr->state);
 
+
 		switch (itr->state) {
 		case DEV_ST_TRANSITION_PBL:
 			write_lock_irq(&mhi_cntrl->pm_lock);
@@ -856,7 +901,7 @@ void mhi_pm_st_worker(struct work_struct *work)
 	}
 }
 
-int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+static int __mhi_pm_suspend(struct mhi_controller *mhi_cntrl, bool force)
 {
 	struct mhi_chan *itr, *tmp;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
@@ -870,8 +915,8 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 		return -EIO;
 
 	/* Return busy if there are any pending resources */
-	if (atomic_read(&mhi_cntrl->dev_wake) ||
-	    atomic_read(&mhi_cntrl->pending_pkts))
+	if (!force && (atomic_read(&mhi_cntrl->dev_wake) ||
+		       atomic_read(&mhi_cntrl->pending_pkts)))
 		return -EBUSY;
 
 	/* Take MHI out of M2 state */
@@ -897,8 +942,8 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 
 	write_lock_irq(&mhi_cntrl->pm_lock);
 
-	if (atomic_read(&mhi_cntrl->dev_wake) ||
-	    atomic_read(&mhi_cntrl->pending_pkts)) {
+	if (!force && (atomic_read(&mhi_cntrl->dev_wake) ||
+		       atomic_read(&mhi_cntrl->pending_pkts))) {
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 		return -EBUSY;
 	}
@@ -959,7 +1004,24 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 
 	return 0;
 }
+
+int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+{
+	return __mhi_pm_suspend(mhi_cntrl, false);
+}
 EXPORT_SYMBOL_GPL(mhi_pm_suspend);
+
+/*
+ * Downstream's mhi_force_suspend(): go to M3 even with queued buffers or a held
+ * wake.  The SDX55 needs one such cycle right after mission mode to retune its
+ * PCIe PHY, and by then every control channel has receive buffers posted, so
+ * the polite version always answers -EBUSY.
+ */
+int mhi_pm_suspend_force(struct mhi_controller *mhi_cntrl)
+{
+	return __mhi_pm_suspend(mhi_cntrl, true);
+}
+EXPORT_SYMBOL_GPL(mhi_pm_suspend_force);
 
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 {

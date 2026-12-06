@@ -164,6 +164,29 @@
 #define MHI_TRE_GET_EV_VEID(tre)	FIELD_GET(GENMASK(23, 16), (MHI_TRE_GET_DWORD(tre, 0)))
 #define MHI_TRE_GET_EV_LINKSPEED(tre)	FIELD_GET(GENMASK(31, 24), (MHI_TRE_GET_DWORD(tre, 1)))
 #define MHI_TRE_GET_EV_LINKWIDTH(tre)	FIELD_GET(GENMASK(7, 0), (MHI_TRE_GET_DWORD(tre, 0)))
+#define MHI_TRE_GET_EV_BW_REQ_SEQ(tre)	FIELD_GET(GENMASK(15, 8), (MHI_TRE_GET_DWORD(tre, 0)))
+
+/* Capability list in the MHI register space, walked from MISC */
+#define MHI_MISC_OFFSET			0x24
+#define MHI_CAP_CAPID_MASK		GENMASK(31, 24)
+#define MHI_CAP_NEXT_CAP_MASK		GENMASK(23, 12)
+#define MHI_BW_SCALE_CAP_ID		3
+
+/* Bandwidth scaling capability, one register past the capability header */
+#define MHI_BW_SCALE_CFG_OFFSET		0x04
+#define MHI_BW_SCALE_CFG_CHAN_DB_ID	GENMASK(31, 25)
+#define MHI_BW_SCALE_CFG_ENABLED	BIT(24)
+#define MHI_BW_SCALE_CFG_ER_ID		GENMASK(23, 19)
+#define MHI_BW_SCALE_CHAN_DB		126
+#define MHI_BW_SCALE_NACK		0xf
+
+#define MHI_BW_SCALE_SETUP(er_index) \
+	(FIELD_PREP(MHI_BW_SCALE_CFG_CHAN_DB_ID, MHI_BW_SCALE_CHAN_DB) | \
+	 MHI_BW_SCALE_CFG_ENABLED | \
+	 FIELD_PREP(MHI_BW_SCALE_CFG_ER_ID, er_index))
+
+#define MHI_BW_SCALE_RESULT(status, seq) \
+	(FIELD_PREP(GENMASK(11, 8), (status)) | FIELD_PREP(GENMASK(7, 0), (seq)))
 
 /* State change event */
 #define MHI_SC_EV_PTR			0

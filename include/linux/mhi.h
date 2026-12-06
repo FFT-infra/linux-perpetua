@@ -119,10 +119,12 @@ struct image_info {
  * struct mhi_link_info - BW requirement
  * @target_link_speed: Link speed as defined by TLS bits in LinkControl reg
  * @target_link_width: Link width as defined by NLW bits in LinkStatus reg
+ * sequence_num - Sequence number of the request, echoed back in the answer
  */
 struct mhi_link_info {
 	unsigned int target_link_speed;
 	unsigned int target_link_width;
+	int sequence_num;
 };
 
 /**
@@ -201,10 +203,12 @@ enum mhi_ch_ee_mask {
  * enum mhi_er_data_type - Event ring data types
  * @MHI_ER_DATA: Only client data over this ring
  * @MHI_ER_CTRL: MHI control data and client data
+ * @MHI_ER_BW_SCALE: Device asks the host to change the PCIe link bandwidth
  */
 enum mhi_er_data_type {
 	MHI_ER_DATA,
 	MHI_ER_CTRL,
+	MHI_ER_BW_SCALE,
 };
 
 /**
@@ -358,6 +362,8 @@ struct mhi_controller_config {
  * @transition_lock: Lock for protecting MHI state transition list
  * @wlock: Lock for protecting device wakeup
  * @mhi_link_info: Device bandwidth info
+ * @bw_scale_req: Bandwidth request last parsed off the bandwidth event ring
+ * @bw_scale_work: Answers a bandwidth request outside of tasklet context
  * @st_worker: State transition worker
  * @hiprio_wq: High priority workqueue for MHI work such as state transitions
  * @state_event: State change event
@@ -377,6 +383,10 @@ struct mhi_controller_config {
  * @index: Index of the MHI controller instance
  * @bounce_buf: Use of bounce buffer
  * @fbc_download: MHI host needs to do complete image transfer (optional)
+ * @wait_for_sbl: device bounces the link when its SBL takes over, so hold off
+ *                touching MHI MMIO until it has come back (optional)
+ * @poll_events: device does not raise MSI for its event rings, poll them
+ * @ev_poll_work: worker doing that polling
  * @wake_set: Device wakeup set flag
  * @no_m3: Device doesn't support M3 state
  * @irq_flags: irq flags passed to request_irq (optional)
@@ -394,6 +404,7 @@ struct mhi_controller {
 	void __iomem *regs;
 	void __iomem *bhi;
 	void __iomem *bhie;
+	void __iomem *bw_scale_db;
 	void __iomem *wake_db;
 
 	dma_addr_t iova_start;
@@ -437,12 +448,16 @@ struct mhi_controller {
 	spinlock_t transition_lock;
 	spinlock_t wlock;
 	struct mhi_link_info mhi_link_info;
+	struct mhi_link_info bw_scale_req;
+	struct work_struct bw_scale_work;
 	struct work_struct st_worker;
 	struct workqueue_struct *hiprio_wq;
 	wait_queue_head_t state_event;
 
 	void (*status_cb)(struct mhi_controller *mhi_cntrl,
 			  enum mhi_callback cb);
+	int (*bw_scale)(struct mhi_controller *mhi_cntrl,
+			struct mhi_link_info *link_info);
 	void (*wake_get)(struct mhi_controller *mhi_cntrl, bool override);
 	void (*wake_put)(struct mhi_controller *mhi_cntrl, bool override);
 	void (*wake_toggle)(struct mhi_controller *mhi_cntrl);
@@ -463,6 +478,9 @@ struct mhi_controller {
 	int index;
 	bool bounce_buf;
 	bool fbc_download;
+	bool wait_for_sbl;
+	bool poll_events;
+	struct delayed_work ev_poll_work;
 	bool wake_set;
 	bool no_m3;
 	unsigned long irq_flags;
@@ -673,6 +691,12 @@ void mhi_unprepare_after_power_down(struct mhi_controller *mhi_cntrl);
  * @mhi_cntrl: MHI controller
  */
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl);
+
+/**
+ * mhi_pm_suspend_force - Move MHI into a suspended state ignoring pending work
+ * @mhi_cntrl: MHI controller
+ */
+int mhi_pm_suspend_force(struct mhi_controller *mhi_cntrl);
 
 /**
  * mhi_pm_resume - Resume MHI from suspended state
