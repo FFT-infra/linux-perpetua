@@ -18,8 +18,19 @@
 #include "usb_offload_utils.h"
 #include "sdw.h"
 #include "../codecs/rt5514.h"
+#include <sound/cs35l41.h>
 
 #define MI2S_BCLK_RATE		1536000
+#define TDM_BCLK_RATE		12288000
+
+static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
+
+static const struct {
+	unsigned int rx[1];
+} cs35l41_tdm_channel_map[] = {
+	{ .rx = { 0 } },
+	{ .rx = { 2 } },
+};
 
 struct sm8250_snd_data {
 	bool is_barbet;
@@ -84,6 +95,31 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 		qcom_snd_usb_offload_jack_remove(rtd,
 						 &data->usb_offload_jack_setup);
 
+}
+
+static int sm8250_tdm_snd_hw_params(struct snd_pcm_substream *substream,
+				    struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int channels = params_channels(params);
+	int ret;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0x03, 8, 32);
+		if (ret < 0) {
+			dev_err(rtd->dev, "failed to set tdm slot, err:%d\n", ret);
+			return ret;
+		}
+		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
+						  channels, tdm_slot_offset);
+		if (ret < 0) {
+			dev_err(rtd->dev, "failed to set channel map, err:%d\n", ret);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -233,6 +269,50 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		break;
 	}
 
+	case TERTIARY_TDM_RX_0: {
+		int ret, j;
+
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
+		snd_soc_dai_set_sysclk(cpu_dai,
+			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
+			TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+
+		for_each_rtd_codec_dais(rtd, j, codec_dai) {
+			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+			if (ret < 0) {
+				dev_err(rtd->dev, "TDM fmt err:%d\n", ret);
+				return ret;
+			}
+
+			ret = snd_soc_dai_set_sysclk(codec_dai, 0, TDM_BCLK_RATE,
+						     SNDRV_PCM_STREAM_PLAYBACK);
+			if (ret < 0) {
+				dev_err(rtd->dev, "TDM codec sysclk err:%d\n", ret);
+				return ret;
+			}
+
+			ret = snd_soc_component_set_sysclk(codec_dai->component,
+							   CS35L41_CLKID_SCLK, 0,
+							   TDM_BCLK_RATE,
+							   SND_SOC_CLOCK_IN);
+			if (ret < 0 && ret != -ENOTSUPP) {
+				dev_err(rtd->dev, "TDM codec PLL err:%d\n", ret);
+				return ret;
+			}
+
+			if (j < ARRAY_SIZE(cs35l41_tdm_channel_map)) {
+				ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL,
+					ARRAY_SIZE(cs35l41_tdm_channel_map[j].rx),
+					(unsigned int *)cs35l41_tdm_channel_map[j].rx);
+				if (ret < 0) {
+					dev_err(rtd->dev, "Fail to set channel map, err:%d\n", ret);
+					return ret;
+				}
+			}
+		}
+		break;
+	}
+
 	case QUINARY_TDM_RX_0: {
 		unsigned int rx_slots[] = { 0, tdm_slot_width / 8 };
 		unsigned int quin_slots = quin_tdm_slots;
@@ -307,9 +387,22 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
+static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
+				struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	if (cpu_dai->id == TERTIARY_TDM_RX_0)
+		return sm8250_tdm_snd_hw_params(substream, params);
+
+	return 0;
+}
+
 static const struct snd_soc_ops sm8250_be_ops = {
 	.startup = sm8250_snd_startup,
 	.shutdown = qcom_snd_sdw_shutdown,
+	.hw_params = sm8250_snd_hw_params,
 	.hw_free = sm8250_snd_hw_free,
 	.prepare = sm8250_snd_prepare,
 };
