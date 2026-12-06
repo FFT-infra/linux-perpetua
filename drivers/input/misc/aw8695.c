@@ -276,7 +276,7 @@ static int aw8695_detect(struct aw8695_data *haptics)
 		aw8695_hw_reset(haptics);
 		ret = regmap_read(haptics->regmap, AW8695_REG_ID, &id);
 		if (!ret && (id == AW8695_CHIPID || id == AW8697_CHIPID)) {
-			dev_info(haptics->dev, "detected Awinic AW86%02x (id=0x%02x)\n",
+			dev_info(haptics->dev, "detected Awinic AW86%02d (id=0x%02x)\n",
 				 id == AW8697_CHIPID ? 97 : 95, id);
 			return 0;
 		}
