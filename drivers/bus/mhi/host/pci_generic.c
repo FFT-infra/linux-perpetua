@@ -2050,17 +2050,8 @@ static void mhi_pci_mission_mode_work(struct work_struct *work)
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
-	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
-	int err;
-
 	pm_runtime_disable(dev);
-	if (mhi_pdev->mhi_cntrl.wait_for_sbl)
-		mhi_pdev->force_suspend = true;
-	err = mhi_pci_runtime_suspend(dev);
-	mhi_pdev->force_suspend = false;
-	if (err)
-		pm_runtime_enable(dev);
-	return err;
+	return mhi_pci_runtime_suspend(dev);
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
