@@ -21,15 +21,18 @@
 #include <sound/cs35l41.h>
 
 #define MI2S_BCLK_RATE		1536000
-#define TDM_BCLK_RATE		12288000
+#define TERT_TDM_SLOTS		2
+#define TERT_TDM_SLOT_WIDTH	16
+#define TERT_TDM_SLOT_MASK	0x03
+#define TDM_BCLK_RATE		(TERT_TDM_SLOTS * TERT_TDM_SLOT_WIDTH * 48000)
 
-static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
+static unsigned int tdm_slot_offset[8] = {0, 2, 4, 6, 8, 10, 12, 14};
 
 static const struct {
 	unsigned int rx[1];
 } cs35l41_tdm_channel_map[] = {
 	{ .rx = { 0 } },
-	{ .rx = { 2 } },
+	{ .rx = { 1 } },
 };
 
 struct sm8250_snd_data {
@@ -106,7 +109,8 @@ static int sm8250_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 	int ret;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0x03, 8, 32);
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, TERT_TDM_SLOT_MASK,
+					       TERT_TDM_SLOTS, TERT_TDM_SLOT_WIDTH);
 		if (ret < 0) {
 			dev_err(rtd->dev, "failed to set tdm slot, err:%d\n", ret);
 			return ret;
@@ -152,7 +156,7 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	 * format would still win.  Clear the mask to actually force the BE
 	 * format (stock barbet runs QUIN TDM RX as S24_LE).
 	 */
-	if (data->is_barbet)
+	if (data->is_barbet || (cpu_dai && cpu_dai->id == TERTIARY_TDM_RX_0))
 		snd_mask_none(fmt);
 	snd_mask_set_format(fmt, format);
 
@@ -272,10 +276,11 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 	case TERTIARY_TDM_RX_0: {
 		int ret, j;
 
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_IF | SND_SOC_DAIFMT_DSP_A;
 		snd_soc_dai_set_sysclk(cpu_dai,
 			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
 			TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+		snd_soc_dai_set_fmt(cpu_dai, fmt);
 
 		for_each_rtd_codec_dais(rtd, j, codec_dai) {
 			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
