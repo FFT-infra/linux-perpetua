@@ -517,7 +517,6 @@
 	ports {
 		port@0 {
 			csiphy0_ep: endpoint {
-				status = "disabled";
 				clock-lanes = <7>;
 				data-lanes = <0 1>;
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
@@ -625,7 +624,6 @@
 	s5k5e9_vcm: dw9800@c {
 		compatible = "dongwoon,dw9800";
 		reg = <0x0c>;
-		status = "disabled";
 
 		vin-supply = <&vreg_l5c_1p8>;
 		vdd-supply = <&vreg_l7c_2p85>;
@@ -634,8 +632,6 @@
 	s5k5e9@2d {
 		compatible = "samsung,s5k5e9";
 		reg = <0x2d>;
-		/* No mainline S5K5E9 sensor driver is available yet. */
-		status = "disabled";
 
 		vio-supply = <&vreg_l5c_1p8>;
 		vana-supply = <&vreg_l4p>;
