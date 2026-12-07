@@ -1287,6 +1287,8 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&tert_tdm_active>;
 	audio-routing =
+		"IN1_HPHL", "HPHL_OUT",
+		"IN2_HPHR", "HPHR_OUT",
 		"AMIC1", "MIC BIAS1",
 		"AMIC2", "MIC BIAS2",
 		"AMIC3", "MIC BIAS3",
@@ -1313,6 +1315,14 @@
 		};
 	};
 
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
 	speaker-dai-link {
 		link-name = "Tertiary TDM Playback";
 
@@ -1326,6 +1336,22 @@
 
 		codec {
 			sound-dai = <&cs35l41_rcv 0>, <&cs35l41_lcv 0>;
+		};
+	};
+
+	wcd-playback-dai-link {
+		link-name = "WCD Playback";
+
+		cpu {
+			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
 		};
 	};
 
